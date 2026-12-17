@@ -53,8 +53,15 @@ most one hour.
 - The repository holds no secrets. Knowing the Vault address, mount and role
   is not enough to log in: Vault needs a service-account token signed by the
   cluster, for the bound service account.
+- The Vault address, role and service-account token path are fixed in the
+  hook, not read from the environment. Anyone who can start a build can set
+  its environment, and could otherwise point the hook at their own server and
+  collect the service-account token.
 - The JWT and the Vault token go to `curl` on stdin, never as arguments, and
   the GitHub token is never printed.
+- The token is registered with `buildkite-agent redactor`, so Buildkite masks
+  it in logs whatever `env-var-name` is. Shell tracing (`set -x`) is off while
+  the hook runs.
 - `curl` speaks HTTPS only (`--proto =https`, TLS 1.2 or later).
 - `permission-set` and `env-var-name` are checked before any request, so
   neither can change the Vault path or set an unexpected variable.
@@ -68,8 +75,8 @@ most one hour.
 - `bash`, `curl` and `jq` on `PATH`.
 - A Kubernetes job pod with the service-account token mounted. The hook fails
   on any other agent.
-- These variables override defaults, mostly for tests: `VAULT_ADDR`,
-  `VAULT_GITHUB_TOKEN_ROLE` and `VAULT_K8S_TOKEN_FILE`.
+- A `buildkite-agent` that has `redactor add`, to mask the token whatever its
+  variable's name. On an agent without it, the hook warns and goes on.
 
 ## Development
 
@@ -78,8 +85,8 @@ shellcheck hooks/*
 node --test tests/*.test.mjs
 ```
 
-The tests source the hook against a fake `curl` and need only Node 20 or
-later.
+The tests source a copy of the hook, pointed at a stub service-account token,
+against a fake `curl` and `buildkite-agent`. They need only Node 20 or later.
 
 ## Releasing
 

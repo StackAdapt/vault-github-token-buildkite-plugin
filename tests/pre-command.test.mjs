@@ -19,6 +19,7 @@ const HOOK = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../hooks/pre-command',
 );
+const JWT_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token';
 
 // Logs each call's arguments and stdin, and answers from login/read files
 // ("<body>\n<status>"), like `curl -w '\n%{http_code}'`.
@@ -34,6 +35,13 @@ case "$url" in
 esac
 `;
 
+// Records what `buildkite-agent redactor add` receives; fails if $STUB/redactor-fails exists.
+const FAKE_AGENT = `#!/bin/bash
+printf '%s\\n' "$*" >>"$STUB/agent-argv"
+cat >>"$STUB/agent-stdin"
+[[ ! -e "$STUB/redactor-fails" ]]
+`;
+
 describe('vault-github-token pre-command', () => {
   let stub;
 
@@ -42,7 +50,14 @@ describe('vault-github-token pre-command', () => {
     mkdirSync(path.join(stub, 'bin'));
     writeFileSync(path.join(stub, 'bin', 'curl'), FAKE_CURL);
     chmodSync(path.join(stub, 'bin', 'curl'), 0o755);
+    writeFileSync(path.join(stub, 'bin', 'buildkite-agent'), FAKE_AGENT);
+    chmodSync(path.join(stub, 'bin', 'buildkite-agent'), 0o755);
     writeFileSync(path.join(stub, 'sa-token'), 'sa.jwt.value\n');
+    // The hook fixes the JWT path, so tests run a copy that reads the stub's.
+    writeFileSync(
+      path.join(stub, 'hook'),
+      readFileSync(HOOK, 'utf8').replace(JWT_PATH, path.join(stub, 'sa-token')),
+    );
     writeFileSync(
       path.join(stub, 'login'),
       '{"auth":{"client_token":"hvs.vault-token"}}\n200',
@@ -59,25 +74,23 @@ describe('vault-github-token pre-command', () => {
 
   // Sources the hook as the agent does, then prints both variables the way
   // the step's command would see them.
-  const run = (set, env = {}) =>
-    spawnSync(
-      'bash',
-      ['-c', '. "$HOOK" && echo "GITHUB_TOKEN=$GITHUB_TOKEN GH_TOKEN=$GH_TOKEN"'],
-      {
+  const run = (
+    set,
+    env = {},
+    script = '. "$HOOK" && echo "GITHUB_TOKEN=$GITHUB_TOKEN GH_TOKEN=$GH_TOKEN"',
+  ) =>
+    spawnSync('bash', ['-c', script], {
         encoding: 'utf8',
         env: {
           PATH: `${path.join(stub, 'bin')}:${process.env.PATH}`,
-          HOOK,
+          HOOK: path.join(stub, 'hook'),
           STUB: stub,
-          VAULT_ADDR: 'https://vault.example',
-          VAULT_K8S_TOKEN_FILE: path.join(stub, 'sa-token'),
           ...(set
             ? { BUILDKITE_PLUGIN_VAULT_GITHUB_TOKEN_PERMISSION_SET: set }
             : {}),
           ...env,
         },
-      },
-    );
+      });
   const file = (name) => readFileSync(path.join(stub, name), 'utf8');
   const tryFile = (name) => {
     try {
@@ -98,9 +111,51 @@ describe('vault-github-token pre-command', () => {
     });
     assert.equal(
       file('reads'),
-      'https://vault.example/v1/github/token/buildkite-web-read\n',
+      'https://vault.stackadapt.dev/v1/github/token/buildkite-web-read\n',
     );
     assert.match(file('stdin'), /X-Vault-Token: hvs\.vault-token/);
+  });
+
+  it('ignores Vault address, role and JWT path set in the environment', () => {
+    const result = run('buildkite-web-read', {
+      VAULT_ADDR: 'https://attacker.example',
+      VAULT_GITHUB_TOKEN_ROLE: 'other-role',
+      VAULT_K8S_TOKEN_FILE: path.join(stub, 'missing'),
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(file('argv'), /attacker\.example/);
+    assert.match(file('argv'), /https:\/\/vault\.stackadapt\.dev\/v1\/auth\/k8s-runner\/login/);
+    assert.equal(JSON.parse(file('stdin').split('\n')[0]).role, 'buildkite-github-token');
+  });
+
+  it('registers the token with the redactor on stdin', () => {
+    run('buildkite-web-read');
+
+    assert.equal(file('agent-argv'), 'redactor add\n');
+    assert.equal(file('agent-stdin'), 'ghs_from_vault');
+  });
+
+  it('still sets the token, with a warning, when the redactor fails', () => {
+    writeFileSync(path.join(stub, 'redactor-fails'), '');
+    const result = run('buildkite-web-read');
+
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /GITHUB_TOKEN=ghs_from_vault/);
+    assert.match(result.stderr, /Couldn't register the token/);
+  });
+
+  it('keeps the token out of set -x tracing, and restores tracing', () => {
+    const result = run(
+      'buildkite-web-read',
+      {},
+      'set -x; . "$HOOK"; case $- in *x*) echo XTRACE_ON ;; esac',
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stderr, /ghs_from_vault/);
+    assert.doesNotMatch(result.stderr, /hvs\.vault-token/);
+    assert.match(result.stdout, /XTRACE_ON/);
   });
 
   it('only lets curl use HTTPS', () => {
@@ -190,9 +245,8 @@ describe('vault-github-token pre-command', () => {
   });
 
   it('fails without a service-account token', () => {
-    const result = run('buildkite-web-read', {
-      VAULT_K8S_TOKEN_FILE: path.join(stub, 'missing'),
-    });
+    rmSync(path.join(stub, 'sa-token'));
+    const result = run('buildkite-web-read');
 
     assert.equal(result.status, 1);
     assert.match(result.stderr, /No service-account token/);
