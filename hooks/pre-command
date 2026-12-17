@@ -1,0 +1,83 @@
+#!/bin/bash
+# Buildkite plugin `pre-command` hook. Sets env-var-name (GITHUB_TOKEN by
+# default) to a GitHub token from Vault's `github/token/<permission-set>`.
+#
+# It logs in to the `k8s-runner` mount with the pod's service-account token,
+# as the `buildkite-github-token` role. Vault revokes the GitHub token when
+# that login expires, so the role's login lasts an hour.
+#
+# The agent sources this hook to pick up its exports, so it only exits on
+# failure and keeps its variables local.
+#
+# The service-account JWT and the Vault token go to curl on stdin, never as
+# arguments, and the GitHub token is never printed.
+
+# Calls Vault over HTTPS only and prints the body; on a non-2xx prints Vault's
+# errors and returns 1. The request body (or a header line, for -H @-) comes
+# on stdin.
+_vault_github_token_call() {
+  local method="$1" url="$2" stdin_flag="$3" response status
+  response="$(curl -sS --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 20 --retry 3 \
+    -X "$method" "$stdin_flag" @- -w '\n%{http_code}' "$url")" || return 1
+  status="${response##*$'\n'}"
+  response="${response%$'\n'*}"
+  if [[ "$status" != 2* ]]; then
+    echo "HTTP $status: $(printf '%s' "$response" | jq -r '.errors // [] | join("; ")' 2>/dev/null | head -c 300)"
+    return 1
+  fi
+  printf '%s' "$response"
+}
+
+_vault_github_token() {
+  local set="${BUILDKITE_PLUGIN_VAULT_GITHUB_TOKEN_PERMISSION_SET:-}"
+  local var="${BUILDKITE_PLUGIN_VAULT_GITHUB_TOKEN_ENV_VAR_NAME:-GITHUB_TOKEN}"
+  local addr="${VAULT_ADDR:-https://vault.stackadapt.dev}"
+  local role="${VAULT_GITHUB_TOKEN_ROLE:-buildkite-github-token}"
+  local jwt_file="${VAULT_K8S_TOKEN_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/token}"
+  local login vault_token response token
+
+  if [[ -z "$set" ]]; then
+    echo "+++ :vault: The vault-github-token plugin needs a permission-set" >&2
+    return 1
+  fi
+  # The set goes into the Vault URL, so it can't carry a path or a query.
+  if [[ ! "$set" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    echo "+++ :vault: permission-set must be lowercase letters, digits and dashes, not '$set'" >&2
+    return 1
+  fi
+  if [[ ! "$var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "+++ :vault: env-var-name must be a shell variable name, not '$var'" >&2
+    return 1
+  fi
+  if [[ ! -r "$jwt_file" ]]; then
+    echo "+++ :vault: No service-account token at $jwt_file, so can't log in to Vault" >&2
+    return 1
+  fi
+
+  if ! login="$(jq -cn --arg role "$role" --rawfile jwt "$jwt_file" '{role: $role, jwt: ($jwt | rtrimstr("\n"))}' |
+    _vault_github_token_call POST "$addr/v1/auth/k8s-runner/login" --data)"; then
+    echo "+++ :vault: Vault login as role $role failed: $login" >&2
+    return 1
+  fi
+  vault_token="$(printf '%s' "$login" | jq -r '.auth.client_token // empty')"
+  if [[ -z "$vault_token" ]]; then
+    echo "+++ :vault: Vault login as role $role returned no token" >&2
+    return 1
+  fi
+
+  if ! response="$(printf 'X-Vault-Token: %s\n' "$vault_token" |
+    _vault_github_token_call GET "$addr/v1/github/token/$set" -H)"; then
+    echo "+++ :vault: Reading github/token/$set failed: $response" >&2
+    return 1
+  fi
+  token="$(printf '%s' "$response" | jq -r '.data.token // empty')"
+  if [[ -z "$token" ]]; then
+    echo "+++ :vault: Vault returned no token for github/token/$set" >&2
+    return 1
+  fi
+
+  export "$var=$token"
+  echo "~~~ :vault: Set $var to a GitHub token from Vault (github/token/$set)"
+}
+
+_vault_github_token || exit 1

@@ -1,0 +1,24 @@
+name: Vault GitHub Token
+description: >-
+  Sets an environment variable (GITHUB_TOKEN by default) to a short-lived
+  GitHub token from Vault's `github/` secrets engine before the step's
+  command runs. The job pod logs in to Vault with its own service-account
+  token, so no GitHub App key is needed.
+author: https://github.com/StackAdapt/vault-github-token-buildkite-plugin
+requirements:
+  - bash
+  - curl
+  - jq
+configuration:
+  properties:
+    permission-set:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9-]*$'
+      description: The Vault permission set to read, from `github/token/<set>`.
+    env-var-name:
+      type: string
+      pattern: '^[A-Za-z_][A-Za-z0-9_]*$'
+      description: The variable to set. Defaults to GITHUB_TOKEN.
+  required:
+    - permission-set
+  additionalProperties: false
