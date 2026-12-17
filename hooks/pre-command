@@ -10,7 +10,10 @@
 # failure and keeps its variables local.
 #
 # The service-account JWT and the Vault token go to curl on stdin, never as
-# arguments, and the GitHub token is never printed.
+# arguments, and the GitHub token is never printed. The Vault address, role
+# and JWT path are fixed here, not read from the environment: anyone who can
+# start a build can set its environment, and could otherwise send the JWT to
+# a server of their choosing.
 
 # Calls Vault over HTTPS only and prints the body; on a non-2xx prints Vault's
 # errors and returns 1. The request body (or a header line, for -H @-) comes
@@ -31,9 +34,9 @@ _vault_github_token_call() {
 _vault_github_token() {
   local set="${BUILDKITE_PLUGIN_VAULT_GITHUB_TOKEN_PERMISSION_SET:-}"
   local var="${BUILDKITE_PLUGIN_VAULT_GITHUB_TOKEN_ENV_VAR_NAME:-GITHUB_TOKEN}"
-  local addr="${VAULT_ADDR:-https://vault.stackadapt.dev}"
-  local role="${VAULT_GITHUB_TOKEN_ROLE:-buildkite-github-token}"
-  local jwt_file="${VAULT_K8S_TOKEN_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/token}"
+  local addr="https://vault.stackadapt.dev"
+  local role="buildkite-github-token"
+  local jwt_file="/var/run/secrets/kubernetes.io/serviceaccount/token"
   local login vault_token response token
 
   if [[ -z "$set" ]]; then
@@ -76,8 +79,25 @@ _vault_github_token() {
     return 1
   fi
 
+  # Buildkite redacts variables named like *_TOKEN on its own; registering the
+  # value covers any env-var-name. Older agents lack `redactor`, so it warns.
+  if ! printf '%s' "$token" | buildkite-agent redactor add >/dev/null 2>&1; then
+    echo "~~~ :warning: Couldn't register the token with buildkite-agent redactor; it is redacted only if $var looks like a secret's name" >&2
+  fi
+
   export "$var=$token"
   echo "~~~ :vault: Set $var to a GitHub token from Vault (github/token/$set)"
 }
 
-_vault_github_token || exit 1
+# Shell tracing (set -x) would print the token as it is exported, so turn it
+# off while the hook runs and restore it after.
+_vault_github_token_quiet() {
+  local xtrace="" status
+  [[ $- == *x* ]] && xtrace=1 && set +x
+  _vault_github_token
+  status=$?
+  [[ -n "$xtrace" ]] && set -x
+  return "$status"
+}
+
+_vault_github_token_quiet || exit 1
